@@ -1,0 +1,33 @@
+pipeline:
+  id: pipeline_adityasga_CT_Based_3DSpine_FEM_Generator_build_4476
+  name: pipeline_adityasga_CT_Based_3DSpine_FEM_Generator_build_4476
+  stages:
+    - name: Build and Validate
+      id: build_and_validate
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      clone:
+        enabled: true
+      cache:
+        enabled: true
+      steps:
+        - name: Install Dependencies
+          id: install_dependencies
+          run:
+            shell: bash
+            script: |-
+              export CI=true
+              python3 --version
+              pip install --upgrade pip
+              pip install -r requirements.txt
+        - name: Syntax Check
+          id: syntax_check
+          run:
+            shell: bash
+            script: |-
+              export CI=true
+              python3 -m compileall -q spine_mesh_pipeline cmd_functions.py run_pipeline.py torch_segment.py
+  tags:
+    onboarding: "true"
