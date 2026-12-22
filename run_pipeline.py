@@ -50,7 +50,7 @@ def add_detail_options(parser):
     parser.add_argument("--window", type=float, nargs=2, default=list(d.window_hu), metavar=("LOW", "HIGH"), help="HU range scaled to 0-1")
     parser.add_argument("--closing-voxels", type=int, default=d.closing_voxels, help="clean-up: morphological closing radius (0 = off)")
     parser.add_argument("--smooth-iterations", type=int, default=d.smooth_iterations, help="volume-preserving Laplacian smoothing (0 = off)")
-    parser.add_argument("--no-snap", action="store_true", help="keep the input outline instead of moving it (<= 1.2 mm) to the edge in the CT")
+    parser.add_argument("--snap-to-ct", action="store_true", help="even out the input outline against the bone edge seen in the CT (for rough label maps)")
     parser.add_argument("--default-thickness", type=float, default=d.cortex.default_mm, help="cortical thickness where the CT cannot tell, mm")
 
 def main():

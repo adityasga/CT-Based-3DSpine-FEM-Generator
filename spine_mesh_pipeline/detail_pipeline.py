@@ -39,7 +39,7 @@ class DetailParams:
     window_hu: tuple = HU_WINDOW                 # intensities are clipped to this and scaled to 0..1
     closing_voxels: int = 1                      # clean-up: seals pinholes in the labels
     smooth_iterations: int = 10                  # Laplacian smoothing of every surface (0 = off)
-    snap_to_ct: bool = True                      # move bone boundaries to the edge seen in the CT (at most 1.2 mm)
+    snap_to_ct: bool = False                     # even out bone boundaries against the edge seen in the CT
     cortex: CortexParams = field(default_factory=CortexParams)
 
 

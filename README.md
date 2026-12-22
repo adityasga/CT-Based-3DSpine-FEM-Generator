@@ -33,6 +33,7 @@ CT scan (NIfTI)  →  segmentation (label map)  →  cleaned watertight STL  →
 - [Installation](#installation)
 - [Quickstart](#quickstart)
 - [Pipeline stages](#pipeline-stages)
+- [Detailed segmentation](#detailed-segmentation-endplates-discs-cortical-and-trabecular-bone)
 - [Choosing a segmentation method](#choosing-a-segmentation-method)
 - [Datasets](#datasets)
 - [Adding your own segmentation method](#adding-your-own-segmentation-method)
@@ -61,6 +62,9 @@ CT scan (NIfTI)  →  segmentation (label map)  →  cleaned watertight STL  →
 6. **Meshes cortical and trabecular bone separately** (`biphasic.py`) as one conforming two-material
    tetrahedral mesh, the stepping stone to assigning density-based material properties (see
    [Roadmap](#roadmap--in-development)).
+7. **Segments the fine detail** (`detail`): endplate surfaces with their position and tilt, discs, vertebral bodies,
+   and cortical vs. trabecular bone, starting from any method's label map plus the CT, and assesses the result
+   in four independent ways, Dice included (see [Detailed segmentation](#detailed-segmentation-endplates-discs-cortical-and-trabecular-bone)).
 
 Everything is designed to **resume**: re-running any stage skips work that is already on disk unless you
 pass `--overwrite`, so you can stop, add a case, or try a new method without redoing finished work.
@@ -81,11 +85,16 @@ pass `--overwrite`, so you can stop, add a case, or try a new method without red
 │   ├── quality.py               per-element mesh-quality metrics (matches VTK's vtkMeshQuality)
 │   ├── pipeline.py              orchestrates meshing + accuracy, one job per (method, case)
 │   ├── biphasic.py              cortical shell / trabecular core two-material tet mesh
+│   ├── detail_pipeline.py       endplates, discs, cortical / trabecular bone: the steps and output files
+│   │   preprocess.py, smoothing.py, cortical.py, vertebral_body.py, endplates.py    one step each
+│   ├── detail_quality.py        Dice and distances, reference-free checks, repeatability, phantom scores
+│   │   phantom.py, detail_report.py
 │   ├── report.py                HTML report + summary CSVs
 │   └── viewer.py                label-agreement and cleaning-diff viewers (used by the notebooks)
 ├── colab/segment_on_colab.ipynb GPU segmentation on Google Colab (CTSpinoPelvic1K only)
 ├── label_and_cleaning_viewer.ipynb   inspect labels + cleaning effects interactively
 ├── learn_biphasic_meshing.ipynb      step-by-step walkthrough of the biphasic mesh
+├── tests/                       automated tests for the detailed segmentation (pytest)
 ├── docs/PIPELINE_REFERENCE.md   full technical reference: algorithm, metrics, output schema
 ├── legacy/                      superseded exploratory notebooks/scripts, kept for history
 ├── requirements.txt             the project environment (selection, meshing, evaluation, report)
@@ -183,12 +192,47 @@ free one on Google Colab.
 | `import` | Bring in label maps made elsewhere (Colab, another tool); any method name works |
 | `mesh` | Clean every bone into a watertight STL + per-element quality metrics |
 | `biphasic` | Split each vertebra's mesh into a cortical shell + trabecular core (one conforming tet mesh) |
+| `detail` | Endplates, discs, vertebral bodies, cortical / trabecular bone from labels + CT, with quality assessment |
+| `phantom` | Score `detail` on a synthetic spine whose true geometry is known |
 | `zip` | Package every method's label maps into one `.zip` (e.g. to move between machines) |
 | `evaluate` | Score accuracy vs. ground truth, build summary CSVs and `report.html` |
 
 Full detail on each stage: the exact cleaning algorithm, every quality metric's formula and default
 threshold, and the complete output file schema is in
 [`docs/PIPELINE_REFERENCE.md`](docs/PIPELINE_REFERENCE.md).
+
+## Detailed segmentation: endplates, discs, cortical and trabecular bone
+
+```bash
+# from the published labels and from a model's label maps; two noisy repeats per case for repeatability
+python run_pipeline.py detail   --out my_first_run --methods ground_truth totalsegmentator --repeats 2
+python run_pipeline.py phantom  --out my_first_run          # accuracy on a synthetic spine with known geometry
+python run_pipeline.py evaluate --out my_first_run --methods ground_truth totalsegmentator   # adds it all to report.html
+```
+
+It needs no GPU and does not need the `mesh` stage; on its own it writes `evaluation/detail_report.html`. For each scan:
+
+1. **Resample** the CT and labels to isotropic voxels (0.8 mm) and **normalise** intensities (clipped to -200..1500 HU,
+   scaled to 0..1). The original HU are kept for every measurement.
+2. **Clean** the labels: loose islands, pinholes and noise are removed.
+3. **Split cortical from trabecular bone** using the CT itself: cortical thickness is measured at every surface point by
+   fitting a model of the scanner's blur, instead of assuming one thickness everywhere.
+4. **Separate** each vertebral body from its posterior arch, **find the endplates** (L1-L5 and the top of S1) and **fill in the discs**.
+5. **Smooth** every surface with a Laplacian filter that corrects for shrinkage.
+6. **Measure**: endplate centre, normal, tilt, width, depth, area and concavity; disc height and wedge angle; lumbar lordosis and sacral slope.
+
+**Quality is assessed in four ways**, all in the report and as CSVs:
+
+| Approach | Question it answers |
+|---|---|
+| Dice, HD95, surface distance, volume error | How well does it match a reference: published labels (whole bones), the same analysis on the published labels (all parts), or another model (bodies, discs)? |
+| Checks without a reference | Is the shell denser than the core, the surface on a real bone edge, the anatomy plausible and symmetric, with no gaps or overlaps? |
+| Repeatability | Does the answer hold with added noise and a shift of part of a voxel? |
+| Synthetic phantom | How far is it from a known truth? |
+
+To score bodies and discs against an independent model, run `TotalSegmentator -i <ct> -o <folder>/<volume_id> -ta vertebrae_body`
+in the PyTorch environment and pass `--body-reference <folder>`. Method, limits and file formats:
+[`docs/PIPELINE_REFERENCE.md`](docs/PIPELINE_REFERENCE.md#detailed-segmentation-detail).
 
 ## Choosing a segmentation method
 
@@ -255,8 +299,10 @@ and register it in `TORCH_MODELS` in `spine_mesh_pipeline/segmenters.py`.
 ├── segmentations/<method>/<volume_id>_label.nii.gz
 ├── meshes/<method>/<case>/individual_stl/<bone>.stl   + spine_combined.stl, pelvis_combined.stl
 ├── meshes/<method>/<case>/biphasic/                   cortical/trabecular .inp / .msh / .vtu
+├── detail/<method>/<case>/                            label maps, surfaces/, endplates.csv, discs.csv, checks.csv, overlay.png
 └── evaluation/
     ├── report.html                                 open this first
+    ├── detail_report.html, detail_*.csv            the detailed segmentation on its own; detail_dice.csv holds the Dice scores
     ├── mesh_quality.csv, segmentation_accuracy.csv  one row per mesh / structure
     └── summary_by_method*.csv, accuracy_by_method*.csv
 ```
@@ -293,7 +339,7 @@ Issues that came up most often while building and running this on real machines:
   (`ct_at_elements()`), the density/modulus mapping and material-card export are not yet implemented.
 - A multi-dataset version of an end-to-end, run-every-stage-and-inspect-the-output walkthrough notebook
   (an earlier single-dataset one was retired when multi-dataset support was added).
-- Automated tests for the mesh-quality metrics and the cleaning pipeline (currently verified by hand
+- Automated tests for the mesh-quality metrics and the mesh-cleaning stage (the detailed segmentation has them: `pytest tests`; the rest is currently verified by hand
   against VTK's `vtkMeshQuality` and real cases, see [`docs/PIPELINE_REFERENCE.md`](docs/PIPELINE_REFERENCE.md)).
 
 Contributions toward any of these are welcome: open an issue or a pull request.
@@ -310,6 +356,8 @@ A few things worth checking before drawing conclusions from a run (full detail i
   sacrum and S1 combined (`sacrum_with_S1`) for a fairer comparison.
 - **Tetrahedral slivers.** The default fast tet mesher leaves a small fraction of low-quality elements.
   Use `--tet netgen` (slower) for meshes you intend to solve, not just screen.
+- **Cortical thickness** is limited by CT resolution. Vertebral cortex is thinner than a voxel, so read the thickness maps
+  (`surfaces/*.vtp`), not the voxel layer, and treat values as estimates; see the reference for the known bias.
 - **`vbsegm2step`** segments vertebral bodies only, low recall against whole-vertebra ground truth is
   expected; read its precision and its score against `ground_truth_vb` instead.
 

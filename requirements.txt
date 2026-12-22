@@ -16,3 +16,6 @@ matplotlib
 
 # Optional, for the interactive slice slider in label_and_cleaning_viewer.ipynb:
 #   pip install ipywidgets
+
+# Optional, to run the tests (pytest tests):
+#   pip install pytest

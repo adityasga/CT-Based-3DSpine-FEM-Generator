@@ -65,3 +65,17 @@ def test_snapping_repairs_label_boundary_errors():
     bone, _ = snap_and_label(mask, vol, tmap, blocked=(vol.labels > 0) & ~mask)
     assert dice(bone, truth) > dice(mask, truth) + 0.01
     assert not (bone & (vol.labels == 26)).any()
+
+
+def test_snapping_keeps_the_label_maps_own_outline_convention():
+    """Published labels sit outside the CT edge on purpose; evening out must not shrink the bone to that edge."""
+    from conftest import load
+    from scipy import ndimage
+    vol = load(make_phantom(PhantomSpec(levels=(24,), hips=False)))
+    mask = ndimage.binary_dilation(vol.labels == 24) & (vol.labels != 26)
+    tmap = fit_thickness(vol, mask, bone_surface(mask, vol), 1300, 0.6, CortexParams(), 3.0)
+    assert 0.3 < tmap.offset < 1.1
+    bone, tissue = snap_and_label(mask, vol, tmap, blocked=(vol.labels > 0) & ~mask)
+    assert abs(bone.sum() / mask.sum() - 1) < 0.05
+    kept, _ = snap_and_label(mask, vol, tmap, snap=False)
+    assert np.array_equal(kept, mask)

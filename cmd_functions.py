@@ -156,7 +156,7 @@ def cmd_evaluate(args):
 
 def detail_params_from(args):
     return DetailParams(spacing_mm=args.spacing, window_hu=tuple(args.window), closing_voxels=args.closing_voxels,
-                        smooth_iterations=args.smooth_iterations, snap_to_ct=not args.no_snap,
+                        smooth_iterations=args.smooth_iterations, snap_to_ct=args.snap_to_ct,
                         cortex=CortexParams(default_mm=args.default_thickness))
 
 def cmd_detail(args):

@@ -112,6 +112,60 @@ Voxel Dice per bone, plus HD95 and ASSD between each approach's cleaned mesh and
 `sacrum_with_S1` scores sacrum and S1 together, because the dataset's S1 is a planar cut of the sacrum and the models cut it elsewhere.
 Structures an approach finds outside the ground-truth field of view are listed as `not_in_ground_truth`.
 
+## Detailed segmentation (`detail`)
+
+Input: any method's whole-bone label map plus the CT. One module per step in `spine_mesh_pipeline/`.
+
+| Step | Module | What happens |
+|---|---|---|
+| Resample, normalise | `preprocess.py` | Crop to the bones + 15 mm, rotate to patient axes, 0.8 mm isotropic (`--spacing`). `ct_norm` = HU clipped to `--window` and scaled to 0..1. Measurements use the resampled HU, not `ct_norm`. Pretrained models are given the original CT, as they expect. |
+| Clean | `preprocess.py` | Largest component per bone, 1-voxel closing, cavities filled. |
+| Cortex | `cortical.py` | At each surface vertex the CT profile through the cortex is fitted with soft tissue, cortex and trabecular bone, blurred by a Gaussian (the approach of Treece et al., 2010). Cortical density and blur are estimated once per scan. Points the model cannot explain take their neighbours' value, then `--default-thickness`. |
+| Boundary | `cortical.py` | The input outline is kept. `--snap-to-ct` evens out its dents and bumps against the bone edge in the CT (at most 1.2 mm), keeping its typical distance from that edge. |
+| Body | `vertebral_body.py` | The spinal canal gives the level's own axes; the body is what lies in front of it, minus the pedicles. |
+| Endplates | `endplates.py` | A height map along the body axis, placed at the bone edge in the CT. Centre and normal come from a robust plane through it. |
+| Discs | `endplates.py` | The space between two facing endplates, never overlapping bone. |
+| Smoothing | `smoothing.py` | Laplacian, volume corrected after smoothing (`--smooth-iterations`). |
+
+S1 and the sacrum are treated as one bone. Their boundary in the input labels is kept in `*_bones.nii.gz`.
+
+**Label maps** (`detail/<method>/<NNN_volume_id>/`, all on the isotropic grid):
+
+| File | Values |
+|---|---|
+| `<id>_ct_norm.nii.gz` | normalised CT, 0..1 |
+| `<id>_bones.nii.gz` | the usual bone IDs; discs = 100 + the vertebra above (120 = L1-L2 ... 124 = L5-S1) |
+| `<id>_bodies.nii.gz` | vertebral bodies, 20..24 |
+| `<id>_tissue.nii.gz` | 1 cortical, 2 trabecular, 3 superior endplate, 4 inferior endplate, 5 disc |
+
+`surfaces/`: bones as `.vtp` with `cortical_thickness_mm` and `measured` per point; endplates as `.vtp` and `.stl`; discs as `.stl`.
+`endplates.csv`, `discs.csv`, `checks.csv`, `repeatability.csv` (with `--repeats`), `overlay.png`, `detail.json` (settings, alignment).
+
+**Coordinates and angles.** Positions are in the NIfTI patient frame (right, anterior, superior; mm). Normals point up. Sagittal
+tilt is positive when the endplate leans forward, coronal tilt when it leans to the patient's right.
+
+**Quality tables** (`evaluation/`)
+
+| File | Content |
+|---|---|
+| `detail_dice.csv` | one row per structure and reference: Dice = 2\|A∩B\| / (\|A\|+\|B\|), precision, recall, volume error, HD95, ASSD. For the cortical score the endplates count as cortex. `reference` is `published_labels`, `ground_truth` (the same analysis on the published labels) or `vertebrae_body_model` (`--body-reference`). |
+| `detail_measurement_differences.csv` | endplate angle and position, disc height and wedge, against `ground_truth` |
+| `detail_checks.csv` | reference-free checks with value, limits and pass/fail |
+| `detail_repeatability.csv` | Dice and measurement changes between repeats (15 HU added noise, shift up to half a voxel) |
+| `detail_phantom.csv` | errors against the synthetic spine |
+| `detail_cases.csv`, `detail_endplates.csv`, `detail_discs.csv` | alignment and measurements for every case |
+
+The summary tables cover the cases and methods named in the last `detail` command; finished cases are reused.
+
+**Limits**
+
+- No public dataset has reference labels for endplates or for cortical / trabecular bone. Their Dice is either against the
+  phantom or between two methods; it is not accuracy against an expert.
+- Vertebral cortex is thinner than a CT voxel. Dice is harsh on thin shells: half a voxel of offset costs a third of the score.
+- Thickness depends on the density assumed for solid cortex. It is measured from the pelvis; with no hip in view a typical value
+  (1250 HU) is assumed and `cortical_density_measured` fails. On the phantom, thickness reads about 0.1-0.2 mm too high.
+- Fused levels, implants, fractures and transitional vertebrae have not been tested.
+
 ## Outputs (under `--out`)
 
 ```

@@ -58,12 +58,13 @@ class ProfileFit:
 
 @dataclass
 class ThicknessMap:
-    vertices: np.ndarray                  # bone surface at the edge the CT shows
+    vertices: np.ndarray                  # bone surface, evened out against the CT
     faces: np.ndarray
     thickness: np.ndarray                 # mm, after filling and smoothing
     edge: np.ndarray                      # mm inward from the label surface to the CT bone edge
     measured: np.ndarray                  # True where the CT fit was used directly
     label_vertices: np.ndarray            # the same surface as the input labels had it
+    offset: float                         # typical depth of the CT edge below the input outline, mm
 
 
 def _design(x, edges, thicknesses, sigma):
@@ -224,17 +225,21 @@ def fit_thickness(vol, mask, surface, density, blur, params, max_thickness, snap
         filled = 0.5 * filled + 0.5 * (neighbours @ filled)
         edge = 0.5 * edge + 0.5 * (neighbours @ edge)
     edge = np.clip(edge, -SNAP_LIMIT_MM, np.minimum(SNAP_LIMIT_MM, 0.35 * reach))      # never eat through thin bone
-    moved = laplacian_smooth(vertices - normals * edge[:, None], faces, 5, max_move=vol.spacing / 2) if snap else vertices
-    return ThicknessMap(moved, faces, np.minimum(filled, reach / 2), edge, ok, vertices)
+    offset = float(np.median(edge[ok])) if ok.any() else 0.0
+    move = np.clip(edge - offset, -SNAP_LIMIT_MM, SNAP_LIMIT_MM)
+    moved = laplacian_smooth(vertices - normals * move[:, None], faces, 5, max_move=vol.spacing / 2) if snap else vertices
+    return ThicknessMap(moved, faces, np.minimum(filled, reach / 2), edge, ok, vertices, offset)
 
 
 def snap_and_label(mask, vol, tmap, blocked=None, snap=True):
     """(bone mask, tissue codes) for one bone, both on the volume's grid.
 
-    With snap, the bone's boundary is first moved to the edge the CT shows (tmap.edge, at most SNAP_LIMIT_MM), because a
-    shell this thin is lost if it is painted against a label that is half a voxel off. Voxels in `blocked` (other bones)
-    are never taken. A voxel is then cortical when its centre is shallower than the local thickness. The layer is always
-    about one voxel thick so it stays closed; where the true cortex is thinner, the thickness map holds the answer.
+    With snap, dents and bumps in the bone's boundary are evened out: it is moved to follow the edge the CT shows, at the
+    label map's own typical distance from that edge (tmap.offset). Moving it all the way would impose a different outline
+    convention: published labels sit about 0.6 mm outside the fitted edge, which is 16 % of a vertebra's volume.
+    Voxels in `blocked` (other bones) are never taken. A voxel is cortical when it lies outside the inner cortical surface
+    seen in the CT (edge + thickness). The layer is always about one voxel thick so it stays closed; where the true cortex
+    is thinner, the thickness map holds the answer.
     """
     index = np.argwhere(mask)
     lo, hi = np.maximum(index.min(0) - 4, 0), np.minimum(index.max(0) + 5, mask.shape)
@@ -244,11 +249,12 @@ def snap_and_label(mask, vol, tmap, blocked=None, snap=True):
     depth = (ndimage.distance_transform_edt(crop) * vol.spacing - half) * crop
     depth -= (ndimage.distance_transform_edt(~crop) * vol.spacing - half) * ~crop
     depth, crop = depth[1:-1, 1:-1, 1:-1], crop[1:-1, 1:-1, 1:-1]
-    edge = np.clip(tmap.edge, -SNAP_LIMIT_MM, SNAP_LIMIT_MM) if snap else np.zeros(len(tmap.thickness))
-    band = np.argwhere((depth > -SNAP_LIMIT_MM - half) & (depth < tmap.thickness.max() + SNAP_LIMIT_MM + vol.spacing))
+    move = np.clip(tmap.edge - tmap.offset, -SNAP_LIMIT_MM, SNAP_LIMIT_MM) if snap else np.zeros(len(tmap.thickness))
+    band = np.argwhere((depth > -SNAP_LIMIT_MM - half) & (depth < tmap.thickness.max() + 2 * SNAP_LIMIT_MM + vol.spacing))
     _, vertex = cKDTree(tmap.label_vertices).query(vol.to_world(band + lo), workers=-1)
     here = tuple(band.T)
-    depth[here] -= edge[vertex]                                  # now measured from the CT edge
+    inner = np.maximum(tmap.edge + tmap.thickness - move, 0.75 * vol.spacing)       # below the new outline, mm
+    depth[here] -= move[vertex]                                  # now measured from the new outline
     bone = crop.copy()
     if snap:
         bone[here] = depth[here] > 0
@@ -261,7 +267,7 @@ def snap_and_label(mask, vol, tmap, blocked=None, snap=True):
             bone = parts == sizes.argmax()
         bone = ndimage.binary_fill_holes(bone)
     tissue = np.where(bone, TRABECULAR, 0).astype(np.uint8)
-    shallow = depth[here] < np.maximum(tmap.thickness[vertex], 0.75 * vol.spacing)
+    shallow = depth[here] < inner[vertex]
     cortex = np.zeros_like(bone)
     cortex[here] = shallow
     tissue[bone & cortex] = CORTICAL

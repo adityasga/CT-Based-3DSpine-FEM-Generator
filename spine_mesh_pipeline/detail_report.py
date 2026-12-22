@@ -9,8 +9,8 @@ PARTS = ["whole bone", "vertebral body", "disc", "cortical bone", "trabecular bo
 REFERENCES = {
     "published_labels": ("Dice against the dataset's published labels",
                          "Whole bones only: the dataset has no labels for the finer parts. <code>dice input</code> scores the label map as it came "
-                         "in, <code>dice</code> after cleaning and moving the boundary to the edge seen in the CT. For <code>ground_truth</code> this "
-                         "shows how far that step moved the published outline, not an error."),
+                         "in, <code>dice</code> after cleaning (and <code>--snap-to-ct</code>, if used). For <code>ground_truth</code> this "
+                         "only shows how little those steps changed the published outline."),
     "vertebrae_body_model": ("Dice against an independent vertebral-body and disc model",
                              "TotalSegmentator's <code>vertebrae_body</code> task, a separate neural network. It is not a gold standard: this is "
                              "agreement between two automatic methods. It does not name levels, so they are taken from this pipeline."),
