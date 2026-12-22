@@ -7,6 +7,8 @@
 
 Dice is reported wherever two label maps of the same structure exist.
 """
+from collections.abc import Mapping
+
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -84,16 +86,32 @@ def on_grid(img, affine, shape):
     return out
 
 
+class Masks(Mapping):
+    """{structure name: mask}, each mask built when asked for: thirty full-size masks would fill the memory."""
+
+    def __init__(self, makers):
+        self.makers = makers
+
+    def __getitem__(self, name):
+        return self.makers[name]()
+
+    def __iter__(self):
+        return iter(self.makers)
+
+    def __len__(self):
+        return len(self.makers)
+
+
 def masks_of(bones, bodies, tissue):
-    """{structure name: mask} for everything that can be scored with Dice."""
-    whole = np.where(bones == 29, SACRUM, bones)
-    out = {name: whole == i for i, name in BONE_NAMES.items()}
-    out |= {f"body_{NAMES[i]}": bodies == i for i in LUMBAR}
-    out |= {name: bones == DISC_OFFSET + i for i, name in DISC_NAMES.items()}
-    shell = np.isin(tissue, CORTICAL_CODES)
-    out |= {f"cortical_{name}": shell & (whole == i) for i, name in BONE_NAMES.items()}
-    out |= {f"trabecular_{name}": (tissue == TRABECULAR) & (whole == i) for i, name in BONE_NAMES.items()}
-    return {k: m for k, m in out.items() if m.any()}
+    """Masks for everything that can be scored with Dice."""
+    ids = {i: (SACRUM, 29) if i == SACRUM else (i,) for i in BONE_NAMES}
+    whole = lambda i: np.isin(bones, ids[i])
+    candidates = {name: lambda i=i: whole(i) for i, name in BONE_NAMES.items()}
+    candidates |= {f"body_{NAMES[i]}": lambda i=i: bodies == i for i in LUMBAR}
+    candidates |= {name: lambda i=i: bones == DISC_OFFSET + i for i, name in DISC_NAMES.items()}
+    candidates |= {f"cortical_{name}": lambda i=i: np.isin(tissue, CORTICAL_CODES) & whole(i) for i, name in BONE_NAMES.items()}
+    candidates |= {f"trabecular_{name}": lambda i=i: (tissue == TRABECULAR) & whole(i) for i, name in BONE_NAMES.items()}
+    return Masks({name: make for name, make in candidates.items() if make().any()})
 
 
 def part_of(name):
@@ -106,9 +124,10 @@ def part_of(name):
 def score_masks(prediction, reference, spacing):
     rows = []
     for name in list(dict.fromkeys([*reference, *prediction])):
-        empty = np.zeros_like(next(iter({**reference, **prediction}.values())))
-        rows.append({"structure": name, "part": part_of(name),
-                     **structure_scores(prediction.get(name, empty), reference.get(name, empty), spacing)})
+        r = reference[name] if name in reference else None
+        p = prediction[name] if name in prediction else np.zeros_like(r)
+        r = np.zeros_like(p) if r is None else r
+        rows.append({"structure": name, "part": part_of(name), **structure_scores(p, r, spacing)})
     return rows
 
 
@@ -132,7 +151,8 @@ def score_against_labels(folder, volume_id, published_img, input_img):
     """Whole-bone Dice against the dataset's labels, for the finished segmentation and (dice_input) the label map it started from."""
     bones_img = nib.load(str(folder / f"{volume_id}_bones.nii.gz"))
     grid = (bones_img.affine, bones_img.shape)
-    whole = lambda x: {name: m for i, name in BONE_NAMES.items() if (m := np.isin(x, (26, 29) if i == SACRUM else (i,))).any()}
+    nothing = np.zeros(bones_img.shape, dtype=np.uint8)
+    whole = lambda x: Masks({k: make for k, make in masks_of(x, nothing, nothing).makers.items() if part_of(k) == "whole bone"})
     reference = whole(on_grid(published_img, *grid))
     rows = score_masks(whole(np.asarray(bones_img.dataobj)), reference, float(bones_img.header.get_zooms()[0]))
     before = whole(on_grid(input_img, *grid))
@@ -164,15 +184,16 @@ def score_against_body_model(folder, volume_id, model_folder):
     bodies = np.asarray(nib.load(str(folder / f"{volume_id}_bodies.nii.gz")).dataobj)
     model_body = on_grid(nib.load(str(model_folder / "vertebrae_body.nii.gz")), *grid) > 0
     model_disc, _ = ndimage.label(on_grid(nib.load(str(model_folder / "intervertebral_discs.nii.gz")), *grid) > 0)
-    prediction = {f"body_{NAMES[i]}": bodies == i for i in LUMBAR if (bodies == i).any()}
-    reference = {f"body_{NAMES[i]}": model_body & (bones == i) for i in LUMBAR if (bodies == i).any()}
+    prediction = {f"body_{NAMES[i]}": lambda i=i: bodies == i for i in LUMBAR if (bodies == i).any()}
+    reference = {f"body_{NAMES[i]}": lambda i=i: model_body & (bones == i) for i in LUMBAR if (bodies == i).any()}
     for i, name in DISC_NAMES.items():
         mask = bones == DISC_OFFSET + i
         if mask.any():
             hits = np.bincount(model_disc[mask], minlength=1)
             hits[0] = 0
-            prediction[name], reference[name] = mask, (model_disc == hits.argmax()) if hits.any() else np.zeros_like(mask)
-    return score_masks(prediction, reference, spacing)
+            best = hits.argmax() if hits.any() else -1
+            prediction[name], reference[name] = lambda i=i: bones == DISC_OFFSET + i, lambda best=best: model_disc == best
+    return score_masks(Masks(prediction), Masks(reference), spacing)
 
 
 # ------------------------------------------------------------------------------------------ no reference needed
@@ -250,12 +271,13 @@ def repeatability(run, base, repeats, noise_hu=15.0, seed=0):
     """
     rng, rows = np.random.default_rng(seed), []
     grid = (base.vol.affine, base.vol.labels.shape)
-    reference = {k: m for k, m in detail_masks(base).items() if part_of(k) != "whole bone"}
+    reference = detail_masks(base)
     for repeat in range(repeats):
         other = run(noise_hu, rng.uniform(-0.5, 0.5, 3) * base.vol.spacing, seed + 1 + repeat)
-        moved = {k: on_grid(nib.Nifti1Image(m.astype(np.uint8), other.vol.affine), *grid) > 0 for k, m in detail_masks(other).items() if k in reference}
-        for name, mask in reference.items():
-            rows.append({"structure": name, "measure": "dice", "value": dice(mask, moved.get(name, np.zeros_like(mask)))})
+        moved = masks_of(*(on_grid(nib.Nifti1Image(m, other.vol.affine), *grid) for m in (other.bone_map(), other.body_map(), other.tissue)))
+        for name in reference:
+            if part_of(name) != "whole bone":                  # the input outline is the same in every repeat
+                rows.append({"structure": name, "measure": "dice", "value": dice(reference[name], moved[name]) if name in moved else 0.0})
         for key in base.plates.keys() & other.plates.keys():
             p, q = base.plates[key], other.plates[key]
             angle = np.degrees(np.arccos(np.clip(p.frame.up @ q.frame.up, -1, 1)))
@@ -265,6 +287,7 @@ def repeatability(run, base, repeats, noise_hu=15.0, seed=0):
         for i in base.thickness.keys() & other.thickness.keys():
             rows.append({"structure": BONE_NAMES[i], "measure": "thickness_median_mm",
                          "value": float(abs(np.median(other.thickness[i].thickness) - np.median(base.thickness[i].thickness)))})
+        del other, moved                                       # before the next run needs the room
     if not rows:
         return []
     table = pd.DataFrame(rows).groupby(["structure", "measure"])["value"].agg(["mean", "min", "max"]).reset_index()

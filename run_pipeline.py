@@ -131,7 +131,7 @@ def main():
 
     p = common(sub.add_parser("detail", help="endplates, discs, cortical / trabecular bone + quality assessment"))
     p.add_argument("--methods", nargs="+", default=[GROUND_TRUTH], help="label maps to start from; include ground_truth to compare against it")
-    p.add_argument("--workers", type=int, default=2, help="parallel cases (each uses ~2-4 GB RAM)")
+    p.add_argument("--workers", type=int, default=2, help="parallel cases (each uses ~2 GB RAM, ~4 GB with --repeats)")
     p.add_argument("--repeats", type=int, default=0, help="repeatability: re-run each case this many times with noise and a shift")
     p.add_argument("--body-reference", help="folder of <volume_id>/vertebrae_body.nii.gz + intervertebral_discs.nii.gz made by "
                                             "`TotalSegmentator -ta vertebrae_body`; adds Dice for bodies and discs")

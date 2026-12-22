@@ -157,6 +157,20 @@ tilt is positive when the endplate leans forward, coronal tilt when it leans to 
 
 The summary tables cover the cases and methods named in the last `detail` command; finished cases are reused.
 
+**Validation so far** (two CTSpinoPelvic1K scans, 0946 and 1068; small, so read it as a check that the method works, not as its accuracy)
+
+| | Whole bone | Vertebral body | Disc | Cortical | Trabecular |
+|---|---|---|---|---|---|
+| Dice, TotalSegmentator labels vs published labels | 0.948 | – | – | – | – |
+| Dice, same analysis on TotalSegmentator vs published labels | 0.946 | 0.968 | 0.927 | 0.780 | 0.952 |
+| Dice, this method on published labels vs the `vertebrae_body` model | – | 0.944 | 0.853 | – | – |
+| Dice, phantom with 0.6 mm label error vs truth | 0.954 | 0.955 | 0.946 | 0.664 | 0.954 |
+| Dice between a scan and its noisy, shifted repeat | – | 0.985 | 0.974 | 0.912 | 0.974 |
+
+Endplates: at most 0.3 degrees and 0.05 mm from the truth on the phantom; median 0.2 and worst 3.7 degrees (S1) between
+TotalSegmentator and published labels; at most 1.5 degrees between repeats. Discs come out about 11-27 % larger than the `vertebrae_body` model's.
+`--snap-to-ct` raised Dice on the phantom but not on these scans (whole bone 0.944 with it, 0.948 without), so it is off by default.
+
 **Limits**
 
 - No public dataset has reference labels for endplates or for cortical / trabecular bone. Their Dice is either against the

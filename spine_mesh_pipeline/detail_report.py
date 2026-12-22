@@ -13,7 +13,8 @@ REFERENCES = {
                          "only shows how little those steps changed the published outline."),
     "vertebrae_body_model": ("Dice against an independent vertebral-body and disc model",
                              "TotalSegmentator's <code>vertebrae_body</code> task, a separate neural network. It is not a gold standard: this is "
-                             "agreement between two automatic methods. It does not name levels, so they are taken from this pipeline."),
+                             "agreement between two automatic methods, and for the <code>totalsegmentator</code> approach both come from the same project. "
+                             "It does not name levels, so they are taken from this pipeline."),
     GROUND_TRUTH: ("Dice against the same analysis run on the published labels",
                    "How much each approach's label map changes the derived parts. Both sides use the same CT and the same code, so errors they "
                    "share do not show."),
@@ -66,8 +67,10 @@ def detail_section(out):
             table = summary[summary["reference"] == reference].dropna(axis=1, how="all")
             s.append(f"<h3>{title}</h3><p>{note}</p>" + table_html(table, [c for c in table.columns if c != "reference"], digits=3))
             charts = [strip_chart(part.assign(method=part["part"]), "dice", PARTS, f"Dice: {method}", "one dot per structure, 1 is perfect")
-                      for method, part in rows.groupby("method", sort=False)]
-            s.append(f"<div class='charts'>{''.join(charts)}</div>")
+                      for method, part in rows.groupby("method", sort=False)
+                      if (reference, method) != ("published_labels", GROUND_TRUTH)]      # its own labels: always about 1
+            width = "" if len(charts) > 1 else ";max-width:560px"             # a lone chart would fill the page
+            s.append(f"<div class='charts' style='margin-top:12px{width}'>{''.join(charts)}</div>" if charts else "")
 
     if "phantom" in t:
         ph = t["phantom"]
@@ -117,8 +120,8 @@ def detail_section(out):
         failed = checks[~checks["passed"].astype(bool)]
         s.append(f"<h3>Checks without a reference: {len(checks) - len(failed)} of {len(checks)} passed</h3>")
         by_check = checks.groupby("check", sort=False).agg(items=("value", "size"), passed=("passed", "sum"), median=("value", "median"),
-                                                          lowest=("value", "min"), highest=("value", "max"), limit_low=("limit_low", "first"),
-                                                          limit_high=("limit_high", "first"), meaning=("meaning", "first")).reset_index()
+                                                          lowest=("value", "min"), highest=("value", "max"), limit_low=("limit_low", "min"),
+                                                          limit_high=("limit_high", "max"), meaning=("meaning", "first")).reset_index()
         s.append(table_html(by_check[by_check["check"] != "found"], [c for c in by_check.columns]))
         if len(failed):
             s.append("<h3>Failed checks</h3>" + table_html(failed.head(200), ["method", "case", "structure", "check", "value", "meaning"]))

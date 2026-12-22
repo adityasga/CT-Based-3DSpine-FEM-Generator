@@ -93,7 +93,11 @@ def segment_detail(ct_img, label_img, params=None, noise_hu=0.0, shift_mm=(0.0, 
     params = params or DetailParams()
     if noise_hu:
         ct = np.asanyarray(ct_img.dataobj, dtype=np.float32)
-        ct_img = nib.Nifti1Image(ct + np.random.default_rng(seed).normal(0, noise_hu, ct.shape).astype(np.float32), ct_img.affine)
+        noise = np.random.default_rng(seed).standard_normal(ct.shape, dtype=np.float32)
+        noise *= noise_hu
+        noise += ct
+        ct_img = nib.Nifti1Image(noise, ct_img.affine)
+        del ct, noise
     vol = preprocess_case(ct_img, label_img, DETAIL_IDS, params.spacing_mm, params.window_hu, shift_mm=shift_mm)
     vol.labels, log = clean_labels(vol.labels, DETAIL_IDS, params.closing_voxels)
 
