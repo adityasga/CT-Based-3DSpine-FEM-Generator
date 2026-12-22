@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .detail_report import detail_section
 from .mesh_quality import Thresholds
 from .labels_specs import MANIFEST_COLUMNS, Manifest_name, VERTEBRAL_BODY_METHODS
 
@@ -259,7 +260,13 @@ document.querySelectorAll('.dot').forEach(g => {
 """
 
 
-def write_report(path, quality, accuracy, by_method, by_class, acc_by_method, acc_by_class, t, params, problems=None):
+def page_html(title, body):
+    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main>"
+            f"<div id='tip'></div><script>{JS}</script></body></html>")
+
+
+def write_report(path, quality, accuracy, by_method, by_class, acc_by_method, acc_by_class, t, params, problems=None, detail=""):
     methods = list(dict.fromkeys(quality["method"])) if len(quality) else []
     done = quality[quality["status"] == "completed"]
     s = []
@@ -316,6 +323,7 @@ def write_report(path, quality, accuracy, by_method, by_class, acc_by_method, ac
         s.append("<h3>By anatomical region</h3>")
         s.append(table_html(acc_by_class, [c for c in acc_by_class.columns]))
 
+    s.append(detail)
     s.append("<h2>Distributions</h2><p>One dot per mesh (its worst element); the black tick is the median; "
              "the shaded side of the limit line fails. Hover a dot for the case and structure.</p><div class='charts'>")
     charts = [
@@ -364,9 +372,7 @@ def write_report(path, quality, accuracy, by_method, by_class, acc_by_method, ac
                  "the minimum structure volume (typically a stray blob given a vertebra label); anything else is a failure.</p>")
         s.append(table_html(failed_runs, [c for c in ["method", "case", "structure", "status"] if c in failed_runs]))
 
-    page = (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>Spine Mesh Evaluation</title><style>{CSS}</style></head><body><main>{''.join(s)}</main>"
-            f"<div id='tip'></div><script>{JS}</script></body></html>")
+    page = page_html("Spine Mesh Evaluation", "".join(s))
     Path(path).write_text(page, encoding="utf-8")
 
 
@@ -390,5 +396,6 @@ def build_reports(out, quality_rows, accuracy_rows, thresholds=None, problems=No
         acc_by_class = summarize_accuracy(accuracy, ["method", "reference", "structure_class"])
         acc_by_method.to_csv(eval_dir / "accuracy_by_method.csv", index=False)
         acc_by_class.to_csv(eval_dir / "accuracy_by_method_and_region.csv", index=False)
-    write_report(eval_dir / "report.html", quality, accuracy, by_method, by_class, acc_by_method, acc_by_class, t, params, problems)
+    write_report(eval_dir / "report.html", quality, accuracy, by_method, by_class, acc_by_method, acc_by_class, t, params, problems,
+                 detail_section(out))
     return eval_dir

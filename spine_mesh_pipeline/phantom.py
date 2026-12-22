@@ -41,6 +41,7 @@ class PhantomSpec:
     psf_sigma: float = 0.5                       # scanner blur, mm
     noise_hu: float = 20.0
     scan_rotation_deg: float = 0.0               # rotates the voxel grid (not the anatomy) about x: an oblique scan
+    label_error_mm: float = 0.0                  # typical boundary error added to the input labels (smooth bumps, ~4 mm across)
     split_s1: bool = False                       # label the top of the sacrum as S1 (29), as CTSpinoPelvic1K does
     seed: int = 0
 
@@ -48,8 +49,11 @@ class PhantomSpec:
 @dataclass
 class Phantom:
     ct_img: nib.Nifti1Image
-    label_img: nib.Nifti1Image
+    label_img: nib.Nifti1Image                   # the input labels, with label_error_mm of boundary error
+    truth_img: nib.Nifti1Image                   # the exact whole-bone labels
     body_img: nib.Nifti1Image                    # vertebral bodies only, same IDs
+    tissue_img: nib.Nifti1Image                  # true cortical (1) / trabecular (2) / disc (5) voxels
+    disc_img: nib.Nifti1Image                    # discs, holding the ID of the vertebra above
     endplates: dict                              # (id, "superior" | "inferior") -> {"center", "normal"}
     thickness: dict                              # id -> mm
     disc_height: float                           # mean distance between the two (concave) endplates
@@ -107,7 +111,7 @@ def _arch_distance(world, center, axes, spec, spinous=22.0):
     return np.min(parts, axis=0)
 
 
-def _render(hu, labels, bodies, grid_origin, h, label_id, bounds, shape, thickness, spec, body=None):
+def _render(hu, labels, bodies, tissue, grid_origin, h, label_id, bounds, shape, thickness, spec, body=None, given=None, bumps=None):
     """Paint one bone into the fine grid, anti-aliased, so thin cortex keeps its true mass."""
     lo = np.clip(np.floor((bounds[0] - grid_origin) / h).astype(int), 0, hu.shape)
     hi = np.clip(np.ceil((bounds[1] - grid_origin) / h).astype(int) + 1, 0, hu.shape)
@@ -117,6 +121,10 @@ def _render(hu, labels, bodies, grid_origin, h, label_id, bounds, shape, thickne
     outer, inner = np.clip(0.5 - d / h, 0, 1), np.clip(0.5 - (d + thickness) / h, 0, 1)
     hu[box] = hu[box] * (1 - outer) + spec.hu_cortical * (outer - inner) + spec.hu_trabecular * inner
     labels[box][d < 0] = label_id
+    if given is not None:
+        given[box][d + bumps[box] < 0] = label_id
+    tissue[box][d < 0] = 2
+    tissue[box][(d < 0) & (d > -thickness)] = 1
     if body is not None:
         bodies[box][body(world) < 0] = label_id
 
@@ -147,7 +155,15 @@ def make_phantom(spec=None):
     low[1], high[1] = min(low[1], top[1] - 75), max(high[1], top[1] + 30)
     size = np.ceil((high - low) / h).astype(int)
     hu = np.full(size, spec.hu_soft, dtype=np.float32)
-    labels, bodies = np.zeros(size, dtype=np.uint8), np.zeros(size, dtype=np.uint8)
+    labels, bodies, tissue, discs = (np.zeros(size, dtype=np.uint8) for _ in range(4))
+
+    given = bumps = None
+    if spec.label_error_mm:
+        given = np.zeros(size, dtype=np.uint8)
+        coarse = np.random.default_rng(spec.seed + 1).normal(size=size // 4 + 2)      # 2 mm lattice, blurred to ~4 mm bumps
+        coarse = ndimage.gaussian_filter(coarse, 1.0)
+        bumps = ndimage.affine_transform(coarse * spec.label_error_mm / coarse.std(), np.full(3, 0.25), output_shape=tuple(size),
+                                         order=1).astype(np.float32)
 
     # discs first; the bones are painted over them
     for lower, upper in [(SACRUM, 24)] + [(k + 1, k) for k in range(23, min(spec.levels) - 1, -1)]:
@@ -159,7 +175,10 @@ def make_phantom(spec=None):
         q = (world - mid) @ axis.T
         inside = _ellipse_distance(q[..., 0], q[..., 1], spec.half_width, spec.half_depth) < 0
         inside &= ((world - a[0]) @ a[1] > -3) & ((world - b[0]) @ b[1] < 3)
-        hu[tuple(slice(x, y) for x, y in zip(lo, hi))][inside] = spec.hu_disc
+        box = tuple(slice(x, y) for x, y in zip(lo, hi))
+        hu[box][inside] = spec.hu_disc
+        between = inside & (_plate_distance(world, *a, axes[lower], spec, 1) > 0) & (_plate_distance(world, *b, axes[upper], spec, -1) > 0)
+        tissue[box][between], discs[box][between] = 5, upper
 
     thickness = {}
     for level in spec.levels:
@@ -167,7 +186,7 @@ def make_phantom(spec=None):
         ends = [(*plates[level, "superior"], 1), (*plates[level, "inferior"], -1)]
         body = lambda w, c=c, ax=ax, ends=ends: _body_distance(w, c, ax, ends, spec)
         shape = lambda w, c=c, ax=ax, body=body: np.minimum(body(w), _arch_distance(w, c, ax, spec))
-        _render(hu, labels, bodies, low, h, level, (c - [42, 72, 36], c + [42, 28, 32]), shape, spec.cortex_vertebra, spec, body)
+        _render(hu, labels, bodies, tissue, low, h, level, (c - [42, 72, 36], c + [42, 28, 32]), shape, spec.cortex_vertebra, spec, body, given, bumps)
         thickness[level] = spec.cortex_vertebra
 
     ax, end = axes[SACRUM], (*plates[SACRUM, "superior"], 1)
@@ -182,12 +201,15 @@ def make_phantom(spec=None):
         arch = _arch_distance(w, -13 * ax[2], ax, spec, spinous=6.0)
         return np.minimum(np.minimum(core, ala), arch)
 
-    _render(hu, labels, bodies, low, h, SACRUM, (np.array([-46, -60, -62]), np.array([46, 32, 14])), sacrum, spec.cortex_sacrum, spec)
+    _render(hu, labels, bodies, tissue, low, h, SACRUM, (np.array([-46, -60, -62]), np.array([46, 32, 14])), sacrum, spec.cortex_sacrum, spec,
+            None, given, bumps)
     thickness[SACRUM] = spec.cortex_sacrum
     if spec.split_s1:
         axis_z = [low[k] + h * np.arange(size[k]) for k in range(3)]
         height = axis_z[0][:, None, None] * ax[2, 0] + axis_z[1][None, :, None] * ax[2, 1] + axis_z[2][None, None, :] * ax[2, 2]
-        labels[(labels == SACRUM) & (height > -24)] = S1
+        for array in (labels, given):
+            if array is not None:
+                array[(array == SACRUM) & (height > -24)] = S1
     if spec.hips:
         for label_id, x in ((HIP_LEFT, -65.0), (HIP_RIGHT, 65.0)):
             c, half = np.array([x, -5.0, -8.0]), np.array([11.0, 40.0, 48.0])
@@ -197,7 +219,7 @@ def make_phantom(spec=None):
                 f = np.linalg.norm(q, axis=-1)
                 return (f - 1) * f / np.maximum(np.linalg.norm(q / half, axis=-1), 1e-6)
 
-            _render(hu, labels, bodies, low, h, label_id, (c - half - 2, c + half + 2), hip, spec.cortex_hip, spec)
+            _render(hu, labels, bodies, tissue, low, h, label_id, (c - half - 2, c + half + 2), hip, spec.cortex_hip, spec, None, given, bumps)
             thickness[label_id] = spec.cortex_hip
 
     # sample onto the scanner grid
@@ -214,7 +236,10 @@ def make_phantom(spec=None):
     ct = ndimage.affine_transform(hu, matrix, offset, output_shape=tuple(count), order=1, cval=spec.hu_soft)
     ct += np.random.default_rng(spec.seed).normal(0, spec.noise_hu, ct.shape).astype(np.float32)
     sample = lambda a: ndimage.affine_transform(a, matrix, offset, output_shape=tuple(count), order=0, cval=0)
+    discs[labels > 0] = 0
     kept = {key: value for key, value in plates.items() if key[0] in spec.levels or key[0] == SACRUM}
     truth = {key: {"center": c - (1 if key[1] == "superior" else -1) * n * spec.concavity / 2, "normal": n} for key, (c, n) in kept.items()}
-    return Phantom(nib.Nifti1Image(ct, affine), nib.Nifti1Image(sample(labels), affine), nib.Nifti1Image(sample(bodies), affine),
+    return Phantom(nib.Nifti1Image(ct, affine), nib.Nifti1Image(sample(labels if given is None else given), affine),
+                   nib.Nifti1Image(sample(labels), affine), nib.Nifti1Image(sample(bodies), affine),
+                   nib.Nifti1Image(sample(tissue), affine), nib.Nifti1Image(sample(discs), affine),
                    truth, thickness, spec.disc_height + spec.concavity, spec)

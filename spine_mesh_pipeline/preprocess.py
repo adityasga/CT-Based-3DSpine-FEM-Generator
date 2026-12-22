@@ -54,7 +54,7 @@ def normalize_hu(hu, window=HU_WINDOW):
 
 def touches_edge(labels, ids):
     """IDs whose voxels reach the first or last plane of the scan: that bone is incomplete."""
-    faces = [np.take(labels, side, axis=axis) for axis in range(3) for side in (0, -1)]
+    faces = [labels[(slice(None),) * axis + (side,)] for axis in range(3) for side in (0, -1)]
     present = set().union(*(np.unique(face).tolist() for face in faces))
     return {i for i in ids if i in present}
 
@@ -69,7 +69,8 @@ def preprocess_case(ct_img, label_img, ids, spacing=0.8, window=HU_WINDOW, margi
     label_data = np.asanyarray(label_img.dataobj)
     if label_data.ndim > 3:
         label_data = label_data[..., 0]
-    label_data = np.rint(label_data).astype(np.int32)
+    if label_data.dtype != np.uint8:                           # every ID used here fits; uint8 keeps large scans quick
+        label_data = np.clip(np.rint(label_data), 0, 255).astype(np.uint8)
     if ct_img.shape[:3] != label_data.shape or not np.allclose(ct_img.affine, label_img.affine, atol=1e-3):
         raise ValueError("CT and label map are on different grids")
     affine = ct_img.affine

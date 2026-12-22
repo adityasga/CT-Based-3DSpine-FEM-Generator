@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import subprocess
+import pandas as pd
 from spine_mesh_pipeline.case_extractor import load_cases, select_cases, manifest_dataset
 from spine_mesh_pipeline import verse, totalseg
 from spine_mesh_pipeline.segmentators import run_torch_model, import_label_maps, zip_label_maps
@@ -12,6 +13,9 @@ from spine_mesh_pipeline.report import build_reports
 from spine_mesh_pipeline.mesh_quality import Thresholds
 from spine_mesh_pipeline.mesh_pipeline import mesh_all, accuracy_all, check_inputs
 from spine_mesh_pipeline.biphasic import BiphasicParams, biphasic_all
+from spine_mesh_pipeline.cortical import CortexParams
+from spine_mesh_pipeline.detail_pipeline import DetailParams, detail_all, run_phantom
+from spine_mesh_pipeline.detail_report import summarize_dice, write_detail_report
 
 def project_folders(requested):
     """Expand --out: `all` means every folder here that holds a selection (selected_manifest.csv)."""
@@ -149,3 +153,31 @@ def cmd_evaluate(args):
     accuracy_rows = accuracy_all(args.out, args.methods, cases, args.workers) if set(REFERENCES) & set(args.methods) else []
     eval_dir = build_reports(args.out, quality_rows, accuracy_rows, thresholds_from(args), problems)
     print(f"Wrote {eval_dir / 'report.html'}")
+
+def detail_params_from(args):
+    return DetailParams(spacing_mm=args.spacing, window_hu=tuple(args.window), closing_voxels=args.closing_voxels,
+                        smooth_iterations=args.smooth_iterations, snap_to_ct=not args.no_snap,
+                        cortex=CortexParams(default_mm=args.default_thickness))
+
+def cmd_detail(args):
+    cases = pick_cases(args)
+    if manifest_dataset(args.out) == DEFAULT_DATASET:       # this dataset's CTs are only downloaded when a stage needs them
+        for case in cases:
+            if not (source_dir(args.out) / case["ct_file"]).exists():
+                fetch(case["ct_file"], source_dir(args.out), args.revision)
+    table = detail_all(args.out, args.methods, cases, detail_params_from(args), args.workers, args.overwrite, args.repeats, args.body_reference)
+    done = (table["status"] == "completed") if len(table) else table
+    for _, row in table[~done].iterrows() if len(table) else ():
+        print(f"{row['method']} / {row['case']}: {row['status']}")
+    dice_file = Path(args.out) / "evaluation" / "detail_dice.csv"
+    if dice_file.exists():
+        print("\nMean Dice:")
+        print(summarize_dice(pd.read_csv(dice_file))[["reference", "method", "part", "structures", "dice_mean", "dice_min"]].round(3).to_string(index=False))
+    print(f"\n{int(done.sum()) if len(table) else 0}/{len(table)} done. Open {write_detail_report(args.out)}")
+    if not len(table) or not done.all():
+        raise SystemExit("Some cases were not segmented; see above.")
+
+def cmd_phantom(args):
+    table = run_phantom(args.out, detail_params_from(args))
+    print(table.assign(error=table["error"].abs()).groupby("measure", sort=False)[["value", "error"]].agg(["mean", "max"]).round(3).to_string())
+    print(f"Open {write_detail_report(args.out)}")

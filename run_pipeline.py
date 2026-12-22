@@ -5,6 +5,8 @@ Stages (each resumable; re-running skips finished work unless --overwrite):
   segment   run a PyTorch model locally (seg_torch conda env; CPU is slow - prefer Colab)
   import    bring in label maps produced elsewhere (Colab zip, other tools)
   mesh      clean every bone into a watertight STL + surface/tet element quality
+  detail    endplates, discs, cortical / trabecular bone from labels + CT, with quality assessment
+  phantom   check `detail` on a synthetic spine with known geometry
   evaluate  accuracy vs ground truth, summary CSVs and evaluation/report.html
 
 Typical run (ground truth + NV-Segment from Colab + TotalSegmentator):
@@ -26,7 +28,8 @@ Outputs:
 """
 
 import argparse
-from cmd_functions import cmd_select, cmd_segment, cmd_import, cmd_zip, cmd_mesh, cmd_evaluate, cmd_biphasic, run_on_folders
+from cmd_functions import cmd_select, cmd_segment, cmd_import, cmd_zip, cmd_mesh, cmd_evaluate, cmd_biphasic, cmd_detail, cmd_phantom, run_on_folders
+from spine_mesh_pipeline.detail_pipeline import DetailParams
 from spine_mesh_pipeline.mesh_quality import Thresholds
 from spine_mesh_pipeline.labels_specs import default_torch_python, GROUND_TRUTH, Torch_Models, DEFAULT_DATASET, DATASETS
 
@@ -40,6 +43,15 @@ def add_thresholds(parser):
     g.add_argument("--max-size-change", type=float, default=t.max_size_change)
     g.add_argument("--min-scaled-jacobian", type=float, default=t.min_scaled_jacobian)
     g.add_argument("--max-fidelity-hd95", type=float, default=t.max_fidelity_hd95_mm, help="mm")
+
+def add_detail_options(parser):
+    d = DetailParams()
+    parser.add_argument("--spacing", type=float, default=d.spacing_mm, help="isotropic voxel size to resample to, mm")
+    parser.add_argument("--window", type=float, nargs=2, default=list(d.window_hu), metavar=("LOW", "HIGH"), help="HU range scaled to 0-1")
+    parser.add_argument("--closing-voxels", type=int, default=d.closing_voxels, help="clean-up: morphological closing radius (0 = off)")
+    parser.add_argument("--smooth-iterations", type=int, default=d.smooth_iterations, help="volume-preserving Laplacian smoothing (0 = off)")
+    parser.add_argument("--no-snap", action="store_true", help="keep the input outline instead of moving it (<= 1.2 mm) to the edge in the CT")
+    parser.add_argument("--default-thickness", type=float, default=d.cortex.default_mm, help="cortical thickness where the CT cannot tell, mm")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -116,6 +128,22 @@ def main():
     p.add_argument("--overwrite", action="store_true")
     add_thresholds(p)
     p.set_defaults(func=cmd_mesh)
+
+    p = common(sub.add_parser("detail", help="endplates, discs, cortical / trabecular bone + quality assessment"))
+    p.add_argument("--methods", nargs="+", default=[GROUND_TRUTH], help="label maps to start from; include ground_truth to compare against it")
+    p.add_argument("--workers", type=int, default=2, help="parallel cases (each uses ~2-4 GB RAM)")
+    p.add_argument("--repeats", type=int, default=0, help="repeatability: re-run each case this many times with noise and a shift")
+    p.add_argument("--body-reference", help="folder of <volume_id>/vertebrae_body.nii.gz + intervertebral_discs.nii.gz made by "
+                                            "`TotalSegmentator -ta vertebrae_body`; adds Dice for bodies and discs")
+    p.add_argument("--revision", default="main", help="ctspinopelvic1k: dataset revision for CTs that still need downloading")
+    p.add_argument("--overwrite", action="store_true")
+    add_detail_options(p)
+    p.set_defaults(func=cmd_detail)
+
+    p = sub.add_parser("phantom", help="score `detail` on a synthetic spine with known geometry")
+    p.add_argument("--out", default="ctspinopelvic_normal", help="project folder")
+    add_detail_options(p)
+    p.set_defaults(func=cmd_phantom)
 
     p = common(sub.add_parser("evaluate", help="accuracy vs ground truth + summaries + HTML report"))
     p.add_argument("--methods", nargs="+", default=[GROUND_TRUTH])

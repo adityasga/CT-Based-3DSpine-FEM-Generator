@@ -30,6 +30,7 @@ TISSUE_NAMES = {CORTICAL: "cortical", TRABECULAR: "trabecular", ENDPLATE_SUPERIO
 OUTSIDE_MM = 2.0                          # how far the profile reaches into the soft tissue
 STEP_MM = 0.2
 MIN_RISE_HU = 150.0
+SNAP_LIMIT_MM = 1.2
 DEPTHS_MM = (2.0, 3.0, 4.5, 6.0)          # inward reach, chosen per point so it stops before the far cortex
 
 
@@ -40,6 +41,7 @@ class CortexParams:
     max_vertebra_mm: float = 3.0
     max_pelvis_mm: float = 5.0
     cortical_hu: float | None = None      # density of solid cortex; None = estimated from the scan
+    assumed_cortical_hu: float = 1250.0   # used when no hip is in view: only thick cortex shows its true density
     blur_mm: float | None = None          # scanner blur (Gaussian sigma); None = estimated from the scan
     max_residual_hu: float = 130.0        # a worse fit than this is not used
 
@@ -56,11 +58,12 @@ class ProfileFit:
 
 @dataclass
 class ThicknessMap:
-    vertices: np.ndarray
+    vertices: np.ndarray                  # bone surface at the edge the CT shows
     faces: np.ndarray
     thickness: np.ndarray                 # mm, after filling and smoothing
     edge: np.ndarray                      # mm inward from the label surface to the CT bone edge
     measured: np.ndarray                  # True where the CT fit was used directly
+    label_vertices: np.ndarray            # the same surface as the input labels had it
 
 
 def _design(x, edges, thicknesses, sigma):
@@ -153,11 +156,12 @@ def _groups(half):
     return np.searchsorted(DEPTHS_MM, half, side="right") - 1
 
 
-def calibrate(vol, surfaces, params, rng_seed=0, n=6000):
+def calibrate(vol, surfaces, params, thick_cortex=True, rng_seed=0, n=6000):
     """Scan-wide cortical density and blur, from a random sample of surface points of every bone.
 
     Density: a high percentile of the profile peaks, which comes from the thickest cortex (pelvis, pedicles), where
-    the blur no longer lowers the peak. Blur: the value that explains the sampled profiles best.
+    the blur no longer lowers the peak. Without thick cortex in view (thick_cortex=False) every peak is lowered and the
+    percentile would overstate thickness by about half, so an assumed typical density is the least it can be. Blur: the value that explains the sampled profiles best.
     """
     rng = np.random.default_rng(rng_seed)
     profiles = []
@@ -171,6 +175,7 @@ def calibrate(vol, surfaces, params, rng_seed=0, n=6000):
     if density is None:
         window = np.abs(x) <= 2.0
         density = float(np.clip(np.percentile(profiles[:, window].max(1), 98), 900.0, vol.window[1]))
+        density = density if thick_cortex else max(density, params.assumed_cortical_hu)
     blur = params.blur_mm
     if blur is None:
         candidates = np.arange(0.4, 1.21, 0.1)
@@ -193,7 +198,7 @@ def spread(values, known, vertices, faces, default, rounds=40):
     return np.where(weight > 0, value, default)
 
 
-def fit_thickness(vol, mask, surface, density, blur, params, max_thickness):
+def fit_thickness(vol, mask, surface, density, blur, params, max_thickness, snap=True):
     """Cortical thickness at every vertex of one bone."""
     vertices, faces = surface
     normals = vertex_normals(vertices, faces)
@@ -218,21 +223,48 @@ def fit_thickness(vol, mask, surface, density, blur, params, max_thickness):
     for _ in range(3):                    # light smoothing: neighbouring profiles share most of their voxels
         filled = 0.5 * filled + 0.5 * (neighbours @ filled)
         edge = 0.5 * edge + 0.5 * (neighbours @ edge)
-    return ThicknessMap(vertices, faces, np.minimum(filled, reach / 2), edge, ok)
+    edge = np.clip(edge, -SNAP_LIMIT_MM, np.minimum(SNAP_LIMIT_MM, 0.35 * reach))      # never eat through thin bone
+    moved = laplacian_smooth(vertices - normals * edge[:, None], faces, 5, max_move=vol.spacing / 2) if snap else vertices
+    return ThicknessMap(moved, faces, np.minimum(filled, reach / 2), edge, ok, vertices)
 
 
-def tissue_labels(mask, vol, tmap):
-    """Cortical / trabecular code for every voxel of one bone.
+def snap_and_label(mask, vol, tmap, blocked=None, snap=True):
+    """(bone mask, tissue codes) for one bone, both on the volume's grid.
 
-    A voxel is cortical when its centre is shallower than the local inner edge of the cortex. The layer is always at
-    least one voxel thick so it stays closed; where the true cortex is thinner, the thickness map holds the answer.
+    With snap, the bone's boundary is first moved to the edge the CT shows (tmap.edge, at most SNAP_LIMIT_MM), because a
+    shell this thin is lost if it is painted against a label that is half a voxel off. Voxels in `blocked` (other bones)
+    are never taken. A voxel is then cortical when its centre is shallower than the local thickness. The layer is always
+    about one voxel thick so it stays closed; where the true cortex is thinner, the thickness map holds the answer.
     """
-    out = np.zeros(mask.shape, dtype=np.uint8)
-    out[mask] = TRABECULAR
-    depth = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1, 1:-1] * vol.spacing - vol.spacing / 2
-    inner = np.maximum(tmap.edge + tmap.thickness, 0)
-    near = np.argwhere(mask & (depth < inner.max() + vol.spacing))
-    _, vertex = cKDTree(tmap.vertices).query(vol.to_world(near), workers=-1)
-    limit = np.maximum(inner[vertex], 0.75 * vol.spacing)
-    out[tuple(near[depth[tuple(near.T)] < limit].T)] = CORTICAL
-    return out
+    index = np.argwhere(mask)
+    lo, hi = np.maximum(index.min(0) - 4, 0), np.minimum(index.max(0) + 5, mask.shape)
+    box = tuple(slice(a, b) for a, b in zip(lo, hi))
+    crop = np.pad(mask[box], 1)
+    half = vol.spacing / 2
+    depth = (ndimage.distance_transform_edt(crop) * vol.spacing - half) * crop
+    depth -= (ndimage.distance_transform_edt(~crop) * vol.spacing - half) * ~crop
+    depth, crop = depth[1:-1, 1:-1, 1:-1], crop[1:-1, 1:-1, 1:-1]
+    edge = np.clip(tmap.edge, -SNAP_LIMIT_MM, SNAP_LIMIT_MM) if snap else np.zeros(len(tmap.thickness))
+    band = np.argwhere((depth > -SNAP_LIMIT_MM - half) & (depth < tmap.thickness.max() + SNAP_LIMIT_MM + vol.spacing))
+    _, vertex = cKDTree(tmap.label_vertices).query(vol.to_world(band + lo), workers=-1)
+    here = tuple(band.T)
+    depth[here] -= edge[vertex]                                  # now measured from the CT edge
+    bone = crop.copy()
+    if snap:
+        bone[here] = depth[here] > 0
+        if blocked is not None:
+            bone &= ~blocked[box] | crop
+        parts, n = ndimage.label(bone)
+        if n > 1:
+            sizes = np.bincount(parts.ravel())
+            sizes[0] = 0
+            bone = parts == sizes.argmax()
+        bone = ndimage.binary_fill_holes(bone)
+    tissue = np.where(bone, TRABECULAR, 0).astype(np.uint8)
+    shallow = depth[here] < np.maximum(tmap.thickness[vertex], 0.75 * vol.spacing)
+    cortex = np.zeros_like(bone)
+    cortex[here] = shallow
+    tissue[bone & cortex] = CORTICAL
+    out_mask, out_tissue = np.zeros_like(mask), np.zeros(mask.shape, dtype=np.uint8)
+    out_mask[box], out_tissue[box] = bone, tissue
+    return out_mask, out_tissue

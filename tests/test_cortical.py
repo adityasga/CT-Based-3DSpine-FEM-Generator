@@ -3,7 +3,7 @@ import pytest
 from scipy.special import ndtr
 
 from spine_mesh_pipeline.cortical import (CORTICAL, STEP_MM, TRABECULAR, CortexParams, bone_surface, calibrate, fit_profiles,
-                                          fit_thickness, reach_inside, tissue_labels)
+                                          fit_thickness, reach_inside, snap_and_label)
 from spine_mesh_pipeline.phantom import PhantomSpec, make_phantom
 from spine_mesh_pipeline.smoothing import vertex_normals
 
@@ -42,8 +42,8 @@ def test_thickness_in_a_scan(t):
     tmap = fit_thickness(vol, mask, surface, density, blur, CortexParams(), 3.0)
     assert abs(np.median(tmap.thickness[tmap.measured]) - t) < 0.25
     assert tmap.measured.mean() > 0.5
-    tissue = tissue_labels(mask, vol, tmap)
-    assert set(np.unique(tissue[mask])) == {CORTICAL, TRABECULAR} and not tissue[~mask].any()
+    bone, tissue = snap_and_label(mask, vol, tmap)
+    assert set(np.unique(tissue[bone])) == {CORTICAL, TRABECULAR} and not tissue[~bone].any()
 
 
 def test_unusable_ct_falls_back_to_the_default(volume):
@@ -52,3 +52,16 @@ def test_unusable_ct_falls_back_to_the_default(volume):
     mask = vol.labels == 24
     tmap = fit_thickness(vol, mask, bone_surface(mask, vol), 1300, 0.6, CortexParams(default_mm=0.9), 3.0)
     assert not tmap.measured.any() and np.median(tmap.thickness) == pytest.approx(0.9)
+
+
+def test_snapping_repairs_label_boundary_errors():
+    from conftest import load
+    from spine_mesh_pipeline.detail_quality import dice, on_grid
+    ph = make_phantom(PhantomSpec(levels=(24,), hips=False, label_error_mm=0.6))
+    vol = load(ph)
+    mask = vol.labels == 24
+    truth = on_grid(ph.truth_img, vol.affine, mask.shape) == 24
+    tmap = fit_thickness(vol, mask, bone_surface(mask, vol), 1300, 0.6, CortexParams(), 3.0)
+    bone, _ = snap_and_label(mask, vol, tmap, blocked=(vol.labels > 0) & ~mask)
+    assert dice(bone, truth) > dice(mask, truth) + 0.01
+    assert not (bone & (vol.labels == 26)).any()
